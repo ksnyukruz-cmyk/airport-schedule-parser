@@ -165,9 +165,14 @@ async function load(refresh = false) {
   writeUrl();
   if (state.controller) state.controller.abort();
   state.controller = new AbortController();
+  const timedOut = { value: false };
+  const timer = setTimeout(() => {
+    timedOut.value = true;
+    state.controller.abort();
+  }, 20000);
   boardEl.classList.add("is-loading");
   errorEl.hidden = true;
-  metaEl.textContent = "Загружаем табло…";
+  metaEl.textContent = "Загрузка…";
   const params = new URLSearchParams({
     airport: state.airport,
     direction: state.direction,
@@ -183,10 +188,17 @@ async function load(refresh = false) {
     state.board = payload;
     renderBoard();
   } catch (error) {
-    if (error.name === "AbortError") return;
+    if (error.name === "AbortError") {
+      if (timedOut.value) {
+        showError("Табло не ответило. Нажмите «Обновить».");
+        metaEl.textContent = "";
+      }
+      return;
+    }
     showError(error.message || "Не удалось получить расписание");
     metaEl.textContent = "";
   } finally {
+    clearTimeout(timer);
     boardEl.classList.remove("is-loading");
   }
 }

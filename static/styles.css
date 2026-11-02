@@ -13,8 +13,8 @@
   --info: #7eb6ff;
   --done: #9aa8b8;
   --shadow: 0 18px 50px rgba(0, 0, 0, 0.28);
-  --mono: "IBM Plex Mono", "Cascadia Mono", Consolas, monospace;
-  --sans: "Manrope", "Segoe UI", sans-serif;
+  --mono: Consolas, "Cascadia Mono", monospace;
+  --sans: "Segoe UI", sans-serif;
 }
 
 * { box-sizing: border-box; }
@@ -22,9 +22,7 @@
 html, body {
   margin: 0;
   min-height: 100%;
-  background:
-    radial-gradient(1200px 500px at 10% -10%, rgba(240, 193, 75, 0.08), transparent 55%),
-    var(--bg);
+  background: var(--bg);
   color: var(--text);
   font-family: var(--sans);
 }

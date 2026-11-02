@@ -6,7 +6,7 @@ import json
 import threading
 import time
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -27,6 +27,7 @@ from app.sources.vko import fetch as fetch_vko
 ROOT = Path(__file__).resolve().parent.parent
 CACHE = ROOT / ".cache" / "summary.json"
 TTL_SECONDS = 6 * 60 * 60
+BUILD_BUDGET = 20
 SVO_CATALOG = "https://svo.su/season/"
 SVO_LIST = "https://svo.su/season/list_v2/"
 SVX_URL = "https://ar-svx.ru/schedule/"
@@ -58,23 +59,50 @@ GAPS = {
 }
 
 _LOCK = threading.Lock()
+_BUILDING = False
 
 
 def get_summary(refresh: bool = False) -> dict:
+    cached = _read_cache()
+    fresh = bool(cached) and _is_fresh(cached)
+    if cached and fresh and not refresh:
+        return cached["payload"]
+    if cached and not refresh:
+        _refresh_later()
+        return cached["payload"]
+    payload = build_summary()
+    _write_cache(payload)
+    return payload
+
+
+def _is_fresh(cached: dict) -> bool:
+    if time.time() - cached["saved_at"] >= TTL_SECONDS:
+        return False
+    airports = (cached.get("payload") or {}).get("airports") or []
+    return not any(item.get("status") == "error" for item in airports)
+
+
+def _refresh_later() -> None:
+    global _BUILDING
     with _LOCK:
-        cached = _read_cache()
-        if cached and not refresh and time.time() - cached["saved_at"] < TTL_SECONDS:
-            return cached["payload"]
-        payload = build_summary()
-        _write_cache(payload)
-        return payload
+        if _BUILDING:
+            return
+        _BUILDING = True
+
+    def run():
+        global _BUILDING
+        try:
+            _write_cache(build_summary())
+        finally:
+            with _LOCK:
+                _BUILDING = False
+
+    threading.Thread(target=run, daemon=True).start()
 
 
 def build_summary() -> dict:
     today = datetime.now(MOSCOW).date()
-    collected = []
-    reports = {}
-    for code, fetcher in (
+    jobs = (
         ("SVO", _fetch_svo),
         ("SVX", lambda: _fetch_svx(today)),
         ("KZN", _fetch_kzn),
@@ -85,12 +113,24 @@ def build_summary() -> dict:
         ("OVB", lambda: _fetch_fr24("OVB")),
         ("MRV", lambda: _fetch_fr24("MRV")),
         ("KGD", lambda: _fetch_fr24("KGD")),
-    ):
-        try:
-            reports[code] = fetcher()
-        except Exception as error:
-            reports[code] = _failed(error)
-        collected.extend(reports[code]["patterns"])
+    )
+    collected = []
+    reports = {}
+    pool = ThreadPoolExecutor(max_workers=len(jobs))
+    try:
+        futures = {pool.submit(fetcher): code for code, fetcher in jobs}
+        done, pending = wait(futures, timeout=BUILD_BUDGET)
+        for future in done:
+            code = futures[future]
+            try:
+                reports[code] = future.result()
+            except Exception as error:
+                reports[code] = _failed(error)
+            collected.extend(reports[code]["patterns"])
+        for future in pending:
+            reports[futures[future]] = _failed(TimeoutError())
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     folded = aggregate(collected)
     airports = []
     for rank, (code, name, passengers) in enumerate(TOP10, start=1):
@@ -127,12 +167,7 @@ def build_summary() -> dict:
     return {
         "built_at": datetime.now(MOSCOW).isoformat(timespec="minutes"),
         "metric": "вылеты",
-        "note": (
-            "Число вылетов, не пассажиры. Шереметьево, Кольцово и Казань разложены "
-            "по дням недели на весь опубликованный сезон. Пулково и Внуково — по официальному табло "
-            "на те дни, которые оно показывает. Домодедово, Сочи, Толмачёво, Минеральные Воды и Храброво — "
-            "по расписанию Flightradar24 на ближайшие дни: у этих аэропортов нет открытой сезонной таблицы."
-        ),
+        "note": "",
         "airports": airports,
         "months": folded["months"],
         "weeks": folded["weeks"],
@@ -149,35 +184,32 @@ def _fetch_svo() -> dict:
         for city in region.get("cities") or []:
             if isinstance(city, dict) and city.get("id"):
                 city_ids.append(str(city["id"]))
-    items, failed = _load_svo_cities(city_ids, 4)
-    if failed:
-        time.sleep(2)
-        extra, failed = _load_svo_cities(failed, 2)
-        items.extend(extra)
-    note = ""
-    status = "ok"
-    if failed:
-        status = "partial"
-        note = f"Не открылись {len(failed)} из {len(city_ids)} направлений."
+    items, failed = _load_svo_cities(city_ids, 6, 12)
+    status = "partial" if failed else "ok"
     return {
         "patterns": parse_svo_items(items),
         "source": "Сезонное расписание Шереметьево",
         "source_url": "https://svo.su/ru/season-schedule",
-        "note": note,
+        "note": "",
         "status": status,
     }
 
 
-def _load_svo_cities(city_ids: list[str], workers: int) -> tuple[list, list[str]]:
+def _load_svo_cities(city_ids: list[str], workers: int, wait_seconds: float) -> tuple[list, list[str]]:
     items: list = []
     failed: list[str] = []
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
         futures = {pool.submit(_svo_city, city_id): city_id for city_id in city_ids}
-        for future in as_completed(futures):
+        done, pending = wait(futures, timeout=wait_seconds)
+        for future in done:
             try:
                 items.extend(future.result())
             except Exception:
                 failed.append(futures[future])
+        failed.extend(futures[future] for future in pending)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     return items, failed
 
 
@@ -223,24 +255,24 @@ def _fetch_kzn() -> dict:
         raise SourceError("Казань не показала список городов сезона")
     patterns = []
     errors = 0
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    pool = ThreadPoolExecutor(max_workers=6)
+    try:
         futures = [pool.submit(_kzn_city, index_url, name, href) for name, href in links]
-        for future in futures:
+        done, pending = wait(futures, timeout=12)
+        for future in done:
             try:
                 patterns.extend(future.result())
             except Exception:
                 errors += 1
-    note = ""
-    status = "ok"
-    if errors:
-        status = "partial"
-        note = f"Не открылись {errors} из {len(links)} городов."
+        errors += len(pending)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     return {
         "patterns": patterns,
         "source": "Сезонное расписание Казани",
         "source_url": index_url,
-        "note": note,
-        "status": status,
+        "note": "",
+        "status": "partial" if errors else "ok",
     }
 
 
@@ -258,7 +290,7 @@ def _fetch_led() -> dict:
         "patterns": patterns,
         "source": "Официальное табло Пулково",
         "source_url": "https://pulkovoairport.ru/",
-        "note": "Табло публикует несколько ближайших дней, не весь сезон.",
+        "note": "",
         "status": "partial",
     }
 
@@ -273,28 +305,23 @@ def _fetch_vko_days() -> dict:
             flights.extend(board.get("flights") or [])
         except Exception:
             errors += 1
-    note = "Табло публикует несколько ближайших дней, не весь сезон."
-    if errors:
-        note = f"{note} Не открылись {errors} из 3 дней."
     return {
         "patterns": patterns_from_board("VKO", flights),
         "source": "Официальное табло Внуково",
         "source_url": "https://www.vnukovo.ru/ru/for-passengers/reysi/online-tablo/",
-        "note": note,
-        "status": "partial",
+        "note": "",
+        "status": "partial" if errors else "ok",
     }
 
 
 def _fetch_fr24(code: str) -> dict:
     today = datetime.now(MOSCOW).date()
     patterns = []
-    opened = 0
     for offset in range(2):
         day = today + timedelta(days=offset)
         stamp = int(datetime(day.year, day.month, day.day, tzinfo=timezone.utc).timestamp())
         try:
             patterns.extend(_fr24_pages(code, stamp))
-            opened += 1
         except Exception:
             continue
     if not patterns:
@@ -302,14 +329,14 @@ def _fetch_fr24(code: str) -> dict:
             "patterns": [],
             "source": "Flightradar24",
             "source_url": f"https://www.flightradar24.com/data/airports/{code.lower()}",
-            "note": GAPS.get(code, "Расписание не открылось."),
+            "note": "",
             "status": "gap",
         }
     return {
         "patterns": patterns,
         "source": "Flightradar24",
         "source_url": f"https://www.flightradar24.com/data/airports/{code.lower()}",
-        "note": "Ближайшие дни из Flightradar24, не весь сезон." if opened else "",
+        "note": "",
         "status": "partial",
     }
 
@@ -335,8 +362,7 @@ def _fr24_pages(code: str, stamp: int) -> list:
 
 
 def _failed(error: Exception) -> dict:
-    note = str(error) if isinstance(error, SourceError) else "Расписание не открылось."
-    return {"patterns": [], "source": "", "source_url": "", "note": note, "status": "error"}
+    return {"patterns": [], "source": "", "source_url": "", "note": "", "status": "error"}
 
 
 def _read_cache() -> dict | None:

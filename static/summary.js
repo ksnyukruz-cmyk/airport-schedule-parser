@@ -1,9 +1,5 @@
 const waitEl = document.querySelector("#wait");
 const errorEl = document.querySelector("#error");
-const noteEl = document.querySelector("#note");
-const cardsEl = document.querySelector("#cards");
-const coverageWrap = document.querySelector("#coverage-wrap");
-const coverageEl = document.querySelector("#coverage");
 const pivotWrap = document.querySelector("#pivot-wrap");
 const headEl = document.querySelector("#head");
 const bodyEl = document.querySelector("#body");
@@ -19,12 +15,6 @@ const state = {
 };
 
 const numberFormat = new Intl.NumberFormat("ru-RU");
-const STATUS = {
-  ok: "сезон",
-  partial: "не все дни",
-  gap: "нет календаря",
-  error: "не открылось",
-};
 
 queryEl.addEventListener("input", () => {
   state.query = queryEl.value.trim().toLowerCase();
@@ -39,56 +29,53 @@ load(false);
 async function load(refresh) {
   waitEl.hidden = false;
   errorEl.hidden = true;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 28000);
   try {
-    const response = await fetch("/api/summary" + (refresh ? "?refresh=true" : ""));
+    const response = await fetch("/api/summary" + (refresh ? "?refresh=true" : ""), { signal: controller.signal });
     const payload = await response.json();
     if (!response.ok) throw new Error(payload.detail || "Сводка не собралась");
     state.data = payload;
-    state.airports = new Set();
+    if (refresh) state.airports = new Set();
     waitEl.hidden = true;
-    renderCoverage();
+    renderFilters();
     render();
+    if (!refresh) watch(payload.built_at);
   } catch (error) {
     waitEl.hidden = true;
     errorEl.hidden = false;
-    errorEl.textContent = error.message || "Сводка не собралась";
+    errorEl.textContent = error.name === "AbortError"
+      ? "Сводка не успела загрузиться. Нажмите «Обновить»."
+      : (error.message || "Сводка не собралась");
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-function renderCoverage() {
+function watch(seen) {
+  for (const delay of [25000, 50000]) {
+    setTimeout(async () => {
+      try {
+        const response = await fetch("/api/summary");
+        if (!response.ok || !state.data) return;
+        const payload = await response.json();
+        if (!payload.built_at || payload.built_at === seen) return;
+        seen = payload.built_at;
+        state.data = payload;
+        renderFilters();
+        render();
+      } catch (error) {
+        return;
+      }
+    }, delay);
+  }
+}
+
+function renderFilters() {
   const data = state.data;
-  noteEl.textContent = data.note;
-  const flights = data.rows.reduce((sum, row) => sum + row.flights, 0);
-  const airlines = new Set(data.rows.map((row) => row.airline_code || row.airline)).size;
-  const cities = new Set(data.rows.map((row) => row.city_code || row.city)).size;
-  const ready = data.airports.filter((airport) => airport.flights).length;
-  cardsEl.hidden = false;
-  cardsEl.innerHTML = [
-    card("Вылетов", flights),
-    card("Авиакомпаний", airlines),
-    card("Направлений", cities),
-    card("Аэропортов с цифрами", ready + " из 10"),
-  ].join("");
-  coverageWrap.hidden = false;
   filtersEl.innerHTML = data.airports.map((airport) => {
     const on = state.airports.size === 0 || state.airports.has(airport.code);
-    return `<button type="button" data-code="${airport.code}" class="${on ? "is-on" : ""}">${airport.code} ${airport.name}</button>`;
-  }).join("");
-  coverageEl.innerHTML = data.airports.map((airport) => {
-    const period = airport.start ? `${formatDay(airport.start)} – ${formatDay(airport.end)}` : "—";
-    const source = airport.source_url
-      ? `<a href="${escapeAttr(airport.source_url)}" target="_blank" rel="noreferrer">${escapeText(airport.source)}</a>`
-      : escapeText(airport.note || "—");
-    const extra = airport.note && airport.source ? `<div class="meta">${escapeText(airport.note)}</div>` : "";
-    return `<tr>
-      <td><span class="code">${airport.code}</span> ${escapeText(airport.name)}<div class="meta">${STATUS[airport.status] || ""}</div></td>
-      <td>${numberFormat.format(airport.passengers)}</td>
-      <td>${airport.flights ? numberFormat.format(airport.flights) : "—"}</td>
-      <td>${airport.airlines || "—"}</td>
-      <td>${airport.cities || "—"}</td>
-      <td>${period}</td>
-      <td>${source}${extra}</td>
-    </tr>`;
+    return `<button type="button" data-code="${airport.code}" class="${on ? "is-on" : ""}">${airport.code}</button>`;
   }).join("");
 }
 
@@ -105,7 +92,7 @@ filtersEl.addEventListener("click", (event) => {
   } else {
     state.airports.add(code);
   }
-  renderCoverage();
+  renderFilters();
   render();
 });
 
@@ -118,8 +105,8 @@ function render() {
   const shown = rows.slice(0, 400);
   const weeks = state.data.weeks || [];
   metaEl.textContent = shown.length === rows.length
-    ? `${numberFormat.format(rows.length)} строк. Частота — вылеты за год, месяц и неделю.`
-    : `Показаны ${numberFormat.format(shown.length)} из ${numberFormat.format(rows.length)}. В CSV попадут все. Частота — вылеты за год, месяц и неделю.`;
+    ? numberFormat.format(rows.length)
+    : `${numberFormat.format(shown.length)} / ${numberFormat.format(rows.length)}`;
   const top = ["АК", "Направление", "АП", "Всего"]
     .map((title) => `<th rowspan="2">${title}</th>`)
     .join("");
@@ -299,21 +286,6 @@ function add(target, source) {
   for (const [key, value] of Object.entries(source || {})) target[key] = (target[key] || 0) + value;
 }
 
-function card(label, value) {
-  const text = typeof value === "number" ? numberFormat.format(value) : value;
-  return `<article class="card"><p class="meta">${label}</p><strong>${text}</strong></article>`;
-}
-
-function formatDay(value) {
-  if (!value) return "";
-  const [year, month, day] = value.split("-");
-  return `${day}.${month}.${year}`;
-}
-
 function escapeText(value) {
   return String(value || "").replace(/[&<>]/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[char]));
-}
-
-function escapeAttr(value) {
-  return escapeText(value).replace(/"/g, "&quot;");
 }
